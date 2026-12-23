@@ -84,6 +84,24 @@ window.PXS_CONFIG = {
         count: "download_count", expiresAt: "expires_at", lastAt: "last_downloaded_at", createdAt: "created_at"
       }
     },
+    /* One row per product in an order (main product + optional add-on). Live rows only (RLS). */
+    orderItems: {
+      name: "pxs_order_items",
+      columns: {
+        id: "id", orderId: "order_id", productId: "product_id", kind: "kind", product: "product_name",
+        price: "price_paise", status: "status", refundedAt: "refunded_at",
+        fulfillment: "fulfillment_status", fulfillmentError: "fulfillment_error", fulfilledAt: "fulfilled_at",
+        attempts: "delivery_attempts", createdAt: "created_at"
+      }
+    },
+    /* Razorpay refunds on add-on orders: outcome full / item / review. */
+    refunds: {
+      name: "pxs_refunds",
+      columns: {
+        id: "id", refundId: "razorpay_refund_id", paymentId: "razorpay_payment_id", orderId: "order_id",
+        amount: "amount_paise", outcome: "outcome", itemId: "item_id", createdAt: "created_at"
+      }
+    },
     products: {
       name: "pxs_products",
       imageBucket: "pxs-product-images",

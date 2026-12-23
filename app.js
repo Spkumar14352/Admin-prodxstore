@@ -35,7 +35,7 @@ async function copy(text){try{await navigator.clipboard.writeText(text);toast('C
 
 /* ================= state ================= */
 const S = { range:C.ui.defaultRange||'today', q:'', txFilter:'all', reviewFilter:'all', msgFilter:'open', view:'dashboard',
-  tx:[], orders:[], downloads:[], products:[], reviews:[], messages:[], subs:[], offer:null, spend:[],
+  tx:[], orders:[], downloads:[], items:[], refunds:[], products:[], reviews:[], messages:[], subs:[], offer:null, spend:[],
   user:null, error:'', loading:false, lastLoad:null };
 let sb = null;
 
@@ -53,6 +53,30 @@ function normOrder(o){
   if(st==='paid' && Number(o.paid)>0 && Number(o.paid)<Number(o.total)) st='part_paid';
   return Object.assign(o,{st,due:Math.max(0,(Number(o.total)||0)-(Number(o.paid)||0))});
 }
+/* Order items: main product + optional add-on, each with its own delivery status.
+   Before the 20261223 migration there is no fulfillment column: delivered = a download link exists. */
+function normItem(i){
+  const st=String(i.status||'active').toLowerCase();
+  let f=i.fulfillment==null?null:String(i.fulfillment).toLowerCase();
+  if(f==null) f=S.downloads.some(d=>String(d.orderId)===String(i.orderId)&&String(d.productId)===String(i.productId))?'delivered':'pending';
+  return Object.assign(i,{st,ful:st==='refunded'?'refunded':f,price:Number(i.price)||0,bump:String(i.kind).toLowerCase()==='bump'});
+}
+function attachItems(){
+  const live=new Set(S.orders.map(o=>String(o.id)));          // orders are already live-only
+  S.items=S.items.filter(i=>live.has(String(i.orderId))).map(normItem);
+  S.refunds=S.refunds.filter(r=>!r.orderId||live.has(String(r.orderId)));
+  const by={}; S.items.forEach(i=>{(by[i.orderId]=by[i.orderId]||[]).push(i);});
+  S.orders.forEach(o=>{o.items=(by[o.id]||[]).sort((a,b)=>(a.bump?1:0)-(b.bump?1:0));});
+  const ob={}; S.orders.forEach(o=>ob[o.id]=o);
+  S.tx.forEach(t=>{const o=ob[t.orderId]; t.items=o?o.items:[]; if(t.items.some(i=>i.bump)) t.withAddon=true;});
+}
+const fulChip=i=>i.ful==='delivered'?chip('paid','Delivered'):i.ful==='failed'?chip('failed','Not delivered'):i.ful==='refunded'?chip('refunded','Refunded'):chip('pending','Pending');
+function itemLines(o,{dl=null,price=true}={}){
+  if(!o.items||!o.items.length) return '';
+  return `<ul class="items">${o.items.map(i=>{
+    const d=dl?dl.find(x=>String(x.productId)===String(i.productId)):null;
+    return `<li><span>${esc(i.product)}${i.bump?' <span class="tag">Add-on</span>':''}</span>${price?`<span class="num sub">${money(i.price)}</span>`:''}${fulChip(i)}${i.ful==='failed'&&i.fulfillmentError?`<span class="sub" style="color:var(--bad)">${esc(i.fulfillmentError)}</span>`:''}${dl?`<span class="sub num">${d?`${+d.count||0} / ${+d.max||'∞'} downloads`:'no link'}</span>`:''}</li>`;}).join('')}</ul>`;
+}
 const EMPTY_OFFER={enabled:false,label:'',text:'',link_url:'',link_label:'',countdown_minutes:60};
 
 /* ================= data: demo ================= */
@@ -69,6 +93,21 @@ function demoData(){
   S.tx=tx.map(normTx);
   S.orders=tx.filter(t=>!t.bump).map(t=>normOrder({id:t.orderId,orderNo:t.invoice.replace('PXS','ORD'),productId:t.productId,product:t.product,customer:t.customer,email:t.email,phone:t.phone,plan:t.kind==='deposit'?'deposit':'full',total:t.kind==='deposit'?39900:t.amount,paid:t.status==='success'?t.amount:0,status:t.status==='success'?'paid':t.status==='refunded'?'refunded':'pending',emailStatus:t.status==='success'?(t.invoice.endsWith('15')?'failed':'sent'):'',emailError:t.invoice.endsWith('15')?'Mailbox full':'',emailSentAt:t.createdAt,createdAt:t.createdAt}));
   S.downloads=S.orders.filter(o=>o.st!=='pending'&&o.st!=='failed').map((o,i)=>({id:'d'+i,orderId:o.id,productId:o.productId,max:5,count:i%4===0?0:Math.min(5,1+i%5),expiresAt:new Date(new Date(o.createdAt).getTime()+7*d).toISOString(),lastAt:i%4===0?null:o.createdAt,createdAt:o.createdAt}));
+  // Itemized orders (main product + Business Communication Template Kit add-on at 199)
+  S.items=[]; S.refunds=[];
+  S.orders.filter(o=>o.plan==='full').forEach((o,k)=>{
+    const t=S.tx.find(x=>x.orderId===o.id);
+    S.items.push({id:'i'+o.id,orderId:o.id,productId:o.productId,kind:'main',product:o.product,price:o.total,status:o.st==='refunded'?'refunded':'active',fulfillment:'delivered'});
+    if(k%3===0&&o.st!=='pending'){
+      const partial=k===3, refundedKit=k===6;
+      S.items.push({id:'k'+o.id,orderId:o.id,productId:'kit',kind:'bump',product:'Business Communication Template Kit',price:19900,status:(o.st==='refunded'||refundedKit)?'refunded':'active',fulfillment:partial?'failed':'delivered',fulfillmentError:partial?'file_unavailable':null});
+      o.total+=19900; o.paid+=o.st==='paid'?19900:0; if(t){t.amount+=19900;t.product=o.product+' + Template Kit';}
+      if(partial) o.emailStatus='partial';
+      if(refundedKit) S.refunds.push({id:'rf'+o.id,refundId:'rfnd_demo'+k,paymentId:t&&t.gatewayPaymentId,orderId:o.id,amount:19900,outcome:'item',itemId:'k'+o.id,createdAt:o.createdAt});
+      if(!partial) S.downloads.push({id:'dk'+o.id,orderId:o.id,productId:'kit',max:5,count:k%2,expiresAt:new Date(new Date(o.createdAt).getTime()+7*d).toISOString(),lastAt:null,createdAt:o.createdAt});
+    }
+  });
+  attachItems();
   S.reviews=[{id:'r1',product_id:'p0',customer_name:'Ravi K.',customer_email:'ravi@example.com',rating:5,body:'Sample review text for the demo.',status:'pending',is_featured:false,created_at:new Date(now-5*h).toISOString()},{id:'r2',product_id:'p1',customer_name:'Ananya S.',customer_email:'ananya@example.com',rating:4,body:'Another sample review for the demo.',status:'approved',is_featured:true,created_at:new Date(now-3*d).toISOString()}];
   S.messages=[{id:'m1',name:'Kiran P.',email:'kiran@example.com',topic:'Download link',message:'Sample message: my download link expired, can you resend?',resolved:false,created_at:new Date(now-3*h).toISOString()}];
   S.subs=[0,1,2,3].map(i=>({id:'s'+i,email:'reader'+(i+1)+'@example.com',created_at:new Date(now-i*2*d).toISOString()}));
@@ -85,6 +124,8 @@ async function loadLive(){
     orders: withEnv(sb.from(T.orders.name).select('*')).order(T.orders.columns.createdAt,{ascending:false}).limit(lim),
     products: sb.from(T.products.name).select('*').order('display_order').order('created_at'),
   };
+  if(T.orderItems) jobs.items=sb.from(T.orderItems.name).select('*').order(T.orderItems.columns.createdAt,{ascending:false}).limit(lim*2);
+  if(T.refunds) jobs.refunds=withEnv(sb.from(T.refunds.name).select('*')).order(T.refunds.columns.createdAt,{ascending:false}).limit(lim);
   if(C.sections.tracking) jobs.downloads=sb.from(T.downloads.name).select('*').order(T.downloads.columns.createdAt,{ascending:false}).limit(lim);
   if(C.sections.reviews) jobs.reviews=sb.rpc(T.reviews.adminListRpc);
   if(C.sections.messages) jobs.messages=sb.from(T.messages.name).select('*').order('created_at',{ascending:false}).limit(500);
@@ -99,6 +140,9 @@ async function loadLive(){
   S.orders=(R.orders||[]).map(r=>normOrder(mapRow(r,T.orders.columns)));
   S.products=R.products||[];
   S.downloads=(R.downloads||[]).map(r=>mapRow(r,T.downloads.columns));
+  S.items=T.orderItems?(R.items||[]).map(r=>mapRow(r,T.orderItems.columns)):[];
+  S.refunds=T.refunds?(R.refunds||[]).map(r=>mapRow(r,T.refunds.columns)):[];
+  attachItems();
   S.reviews=R.reviews||[]; S.messages=R.messages||[]; S.subs=R.subs||[];
   S.offer=Object.assign({},EMPTY_OFFER,(R.offer&&R.offer.value)||{});
   S.spend = C.meta.spendSource==='table'
@@ -152,7 +196,7 @@ function shell(inner){
   const badge={
     messages:S.messages.filter(m=>!m.resolved).length,
     reviews:S.reviews.filter(r=>r.status==='pending').length,
-    tracking:S.orders.filter(o=>String(o.emailStatus||'').toLowerCase()==='failed').length
+    tracking:S.orders.filter(o=>String(o.emailStatus||'').toLowerCase()==='failed'||(o.items||[]).some(i=>i.st==='active'&&i.ful==='failed')).length
   };
   const tone={messages:'info',reviews:'info',tracking:'warn'};
   return `<div class="shell"><aside class="side">
@@ -193,22 +237,39 @@ function metaCard(m){
 }
 function viewDashboard(){
   const tx=S.tx.filter(t=>inRange(t.when)), paid=tx.filter(t=>t.st==='paid');
-  const collected=paid.reduce((a,t)=>a+(+t.amount||0),0), refunded=tx.filter(t=>t.st==='refunded').reduce((a,t)=>a+(+t.amount||0),0);
+  // Part refunds (one add-on, or an amount sent for review) leave the payment paid: count them here.
+  const partRef=S.refunds.filter(r=>r.outcome!=='full'&&inRange(r.createdAt)).reduce((a,r)=>a+(+r.amount||0),0);
+  const collected=paid.reduce((a,t)=>a+(+t.amount||0),0)-partRef, refunded=tx.filter(t=>t.st==='refunded').reduce((a,t)=>a+(+t.amount||0),0)+partRef;
   const main=paid.filter(t=>!t.bump), bumps=paid.filter(t=>t.bump);
-  const byP={}; paid.forEach(t=>{const k=t.product||'—';byP[k]=(byP[k]||0)+(+t.amount||0);});
+  // Add-ons: itemized orders (one payment for main + add-on) and older separate bump payments.
+  const withAddon=main.filter(t=>t.withAddon);
+  const addonItems=withAddon.flatMap(t=>t.items.filter(i=>i.bump&&i.st==='active'));
+  const addonRev=addonItems.reduce((a,i)=>a+i.price,0)+bumps.reduce((a,t)=>a+(+t.amount||0),0);
+  const addonOrders=withAddon.length+bumps.length, attach=main.length?addonOrders/main.length:0, aov=main.length?collected/main.length:0;
+  // By product: split one payment into its items when the items add up to it.
+  const byP={}; paid.forEach(t=>{
+    const its=t.items||[];  // refunded items are already taken off "Collected" above
+    if(its.length>1&&its.reduce((a,i)=>a+i.price,0)===+t.amount) its.filter(i=>i.st==='active').forEach(i=>{byP[i.product]=(byP[i.product]||0)+i.price;});
+    else {const k=t.product||'—';byP[k]=(byP[k]||0)+(+t.amount||0);}
+  });
   const rows=Object.entries(byP).sort((a,b)=>b[1]-a[1]), max=rows[0]?rows[0][1]:1;
   const bySrc={}; paid.forEach(t=>{const k=t.source||'direct / unknown';bySrc[k]=(bySrc[k]||0)+1;});
   const due=S.orders.filter(o=>o.st==='part_paid').reduce((a,o)=>a+o.due,0);
   const failedMail=S.orders.filter(o=>String(o.emailStatus||'').toLowerCase()==='failed').length;
+  const undelivered=S.items.filter(i=>i.st==='active'&&i.ful==='failed').length;
+  const review=S.refunds.filter(r=>r.outcome==='review').length;
   const todo=[
     failedMail&&`<a href="#/tracking">${failedMail} delivery email${failedMail>1?'s':''} failed</a>`,
+    undelivered&&`<a href="#/tracking">${undelivered} purchased item${undelivered>1?'s':''} not delivered</a>`,
+    review&&`<a href="#/orders">${review} refund${review>1?'s':''} to review</a>`,
     S.reviews.filter(r=>r.status==='pending').length&&`<a href="#/reviews">${S.reviews.filter(r=>r.status==='pending').length} review(s) waiting for approval</a>`,
     S.messages.filter(m=>!m.resolved).length&&`<a href="#/messages">${S.messages.filter(m=>!m.resolved).length} open message(s)</a>`
   ].filter(Boolean);
   return topbar(rangeLabel()) + (todo.length?`<div class="banner warn" style="display:flex;flex-wrap:wrap;gap:6px 18px"><strong>To do:</strong> ${todo.join('')}</div>`:'') + `
   <div class="row"><section class="card pad" style="flex:3 1 420px;min-width:0;display:flex;flex-direction:column;gap:20px" aria-label="Money in">
   <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:16px;align-items:flex-end"><div><p class="eyebrow">Collected · ${esc(rangeLabel())}</p><p class="hero num">${money(collected)}</p></div>
-  <dl class="stats num"><div><dt>Sales</dt><dd>${main.length}</dd></div><div><dt>Order bumps</dt><dd>${bumps.length} <span class="muted" style="font-size:13px;font-weight:500">of ${main.length}</span></dd></div><div><dt>Refunded</dt><dd style="color:var(--warn)">${money(refunded)}</dd></div><div><dt>Balance due</dt><dd>${money(due)}</dd></div></dl></div>
+  <dl class="stats num"><div><dt>Sales</dt><dd>${main.length}</dd></div><div><dt>Avg order value</dt><dd>${money(aov)}</dd></div><div><dt>Refunded</dt><dd style="color:var(--warn)">${money(refunded)}</dd></div><div><dt>Balance due</dt><dd>${money(due)}</dd></div></dl></div>
+  <dl class="addon num" aria-label="Add-on performance"><div><dt>Add-on orders</dt><dd>${addonOrders} <span class="muted" style="font-size:13px;font-weight:500">of ${main.length}</span></dd></div><div><dt>Attachment rate</dt><dd>${main.length?Math.round(attach*100)+'%':'—'}</dd></div><div><dt>Add-on revenue</dt><dd>${money(addonRev)}</dd></div></dl>
   <div class="row" style="gap:28px"><div style="flex:2 1 280px;min-width:0"><p style="margin:0 0 10px;font-size:13px;font-weight:600;color:var(--ink-2)">By product</p>
   ${rows.length?`<div class="bars">${rows.map(([p,v])=>`<div><div>${esc(p)}</div><div class="bar" style="width:${Math.max(4,v/max*100)}%;${p===rows[0][0]?'background:var(--accent)':''}"></div></div><span class="num r" style="font-weight:600">${money(v)}</span>`).join('')}</div>`:`<p class="muted" style="margin:0">No paid sales in this period yet.</p>`}</div>
   <div style="flex:1 1 160px;min-width:0"><p style="margin:0 0 10px;font-size:13px;font-weight:600;color:var(--ink-2)">Where buyers came from</p>${Object.keys(bySrc).length?`<dl class="kv" style="grid-template-columns:minmax(0,1fr) auto">${Object.entries(bySrc).sort((a,b)=>b[1]-a[1]).map(([k,v])=>`<dt>${esc(k)}</dt><dd class="num r" style="font-weight:600">${v}</dd>`).join('')}</dl>`:'<p class="muted" style="margin:0">—</p>'}</div></div>
@@ -220,7 +281,7 @@ function viewDashboard(){
 function txTable(list,title,right=''){
   return section(title, table([['Invoice',16],['Product',27],['Buyer',20],['Source',11],['Status',11],['Amount',15,'r']], list.map(t=>`<tr class="click" data-tx="${esc(t.id)}" tabindex="0">
   <th scope="row" style="font-weight:400"><div class="mono">${esc(t.invoice||'—')}</div><div class="sub">${esc(fmtWhen(t.when))}</div></th>
-  <td><div>${esc(t.product)}</div><div class="sub">${t.bump?'<span style="color:var(--accent);font-weight:500">Order bump</span>':esc(kindLabel(t.kind))}</div></td>
+  <td><div>${esc(t.product)}</div><div class="sub">${t.bump?'<span style="color:var(--accent);font-weight:500">Order bump</span>':t.withAddon?`<span style="color:var(--accent);font-weight:500">With add-on</span> · ${t.items.length} items`:esc(kindLabel(t.kind))}</div></td>
   <td><div>${esc(t.customer||'—')}</div><div class="sub">${esc(t.email||t.phone||'')}</div></td>
   <td><div style="font-size:13px">${esc(t.source||'—')}</div><div class="sub" style="text-transform:uppercase">${esc(t.method||'')}</div></td>
   <td>${chip(t.st)}</td>
@@ -241,11 +302,16 @@ function viewOrders(){
   const list=search(S.orders.filter(o=>inRange(o.createdAt)),['orderNo','email','phone','customer','product']);
   return topbar('Orders') + section(`${list.length} orders · ${rangeLabel()}`, table([['Order',16],['Product',26],['Buyer',20],['Status',13],['Delivery email',11],['Paid / total',14,'r']], list.map(o=>`<tr>
   <th scope="row" style="font-weight:400"><div class="mono">${esc(o.orderNo||'—')}</div><div class="sub">${esc(fmtWhen(o.createdAt))}</div></th>
-  <td>${esc(o.product)}<div class="sub">${esc(kindLabel(o.plan))}</div></td><td>${esc(o.customer||'—')}<div class="sub">${esc(o.email||o.phone||'')}</div></td>
+  <td>${o.items&&o.items.length>1?itemLines(o):`${esc(o.product)}<div class="sub">${esc(kindLabel(o.plan))}</div>`}${refundLines(o)}</td><td>${esc(o.customer||'—')}<div class="sub">${esc(o.email||o.phone||'')}</div></td>
   <td>${chip(o.st)}${o.due?`<div class="sub num">${money(o.due)} due</div>`:''}</td>
   <td>${mailChip(o)}</td><td class="r num"><strong>${money(o.paid)}</strong><div class="sub">of ${money(o.total)}</div></td></tr>`),'No orders in this period.'));
 }
-function mailChip(o){const s=String(o.emailStatus||'').toLowerCase();return s==='failed'?chip('failed','Failed'):s==='sent'||s==='delivered'?chip('paid','Sent'):s?chip('pending',o.emailStatus):'<span class="sub">—</span>';}
+function mailChip(o){const s=String(o.emailStatus||'').toLowerCase();return s==='failed'?chip('failed','Failed'):s==='sent'||s==='delivered'?chip('paid','Sent'):s==='partial'?chip('pending','Partial'):s?chip('pending',o.emailStatus):'<span class="sub">—</span>';}
+function refundLines(o){
+  const rs=S.refunds.filter(r=>String(r.orderId)===String(o.id)); if(!rs.length) return '';
+  const name=r=>{const i=(o.items||[]).find(x=>String(x.id)===String(r.itemId));return r.outcome==='full'?'Full refund':r.outcome==='item'?'Refunded: '+(i?i.product:'add-on'):'Refund to review';};
+  return rs.map(r=>`<div class="sub" style="color:${r.outcome==='review'?'var(--bad)':'var(--warn)'}">${esc(name(r))} · ${money(r.amount)} · ${esc(fmtDate(r.createdAt))}</div>`).join('');
+}
 
 /* ================= Delivery tracking ================= */
 function viewTracking(){
@@ -254,17 +320,19 @@ function viewTracking(){
   list=search(list,['orderNo','email','phone','customer','product']);
   const failed=list.filter(o=>String(o.emailStatus||'').toLowerCase()==='failed').length;
   const never=list.filter(o=>!(dl[o.id]||[]).some(d=>+d.count>0)).length;
+  const notDelivered=list.reduce((a,o)=>a+(o.items||[]).filter(i=>i.st==='active'&&i.ful!=='delivered').length,0);
   const canResend=!!C.actions.resendEmailEndpoint&&!DEMO;
   return topbar('Delivery tracking') + `<div class="row">
   <section class="card pad" style="flex:1 1 200px"><p class="eyebrow">Paid orders</p><p class="num" style="font-size:28px;font-weight:600;margin:6px 0 0">${list.length}</p></section>
   <section class="card pad" style="flex:1 1 200px"><p class="eyebrow">Email failed</p><p class="num" style="font-size:28px;font-weight:600;margin:6px 0 0;${failed?'color:var(--bad)':''}">${failed}</p></section>
+  <section class="card pad" style="flex:1 1 200px"><p class="eyebrow">Items not delivered</p><p class="num" style="font-size:28px;font-weight:600;margin:6px 0 0;${notDelivered?'color:var(--bad)':''}">${notDelivered}</p></section>
   <section class="card pad" style="flex:1 1 200px"><p class="eyebrow">Not downloaded yet</p><p class="num" style="font-size:28px;font-weight:600;margin:6px 0 0">${never}</p></section></div>` +
   section('Did every buyer get their product?', table([['Order',15],['Buyer',22],['Product',22],['Email',13],['Downloads',15],['Link expires',13]], list.map(o=>{
     const ds=dl[o.id]||[]; const used=ds.reduce((a,d)=>a+(+d.count||0),0), max=ds.reduce((a,d)=>a+(+d.max||0),0);
     const exp=ds.map(d=>d.expiresAt).filter(Boolean).sort().pop(); const expired=exp&&new Date(exp)<new Date();
     return `<tr><th scope="row" style="font-weight:400"><div class="mono">${esc(o.orderNo||'—')}</div><div class="sub">${esc(fmtWhen(o.createdAt))}</div></th>
-    <td>${esc(o.customer||'—')}<div class="sub">${esc(o.email||o.phone||'')}</div></td><td>${esc(o.product)}</td>
-    <td>${mailChip(o)}${o.emailError?`<div class="sub" style="color:var(--bad)">${esc(o.emailError)}</div>`:''}${String(o.emailStatus).toLowerCase()==='failed'||!o.emailStatus?`<div style="margin-top:6px"><button class="btn ghost sm" data-resend="${esc(o.id)}" ${canResend?'':'disabled title="Set actions.resendEmailEndpoint in config.js"'}>Resend</button></div>`:''}</td>
+    <td>${esc(o.customer||'—')}<div class="sub">${esc(o.email||o.phone||'')}</div></td><td>${o.items&&o.items.length>1?itemLines(o,{dl:ds,price:false}):esc(o.product)}</td>
+    <td>${mailChip(o)}${o.emailError?`<div class="sub" style="color:var(--bad)">${esc(o.emailError)}</div>`:''}${['failed','partial',''].includes(String(o.emailStatus||'').toLowerCase())?`<div style="margin-top:6px"><button class="btn ghost sm" data-resend="${esc(o.id)}" ${canResend?'':'disabled title="Set actions.resendEmailEndpoint in config.js"'}>Resend</button></div>`:''}</td>
     <td>${ds.length?`<span class="num">${used} / ${max||'∞'}</span><div class="prog"><span style="width:${max?Math.min(100,used/max*100):0}%"></span></div>${ds[0].lastAt?`<div class="sub">last ${esc(fmtWhen(ds[0].lastAt))}</div>`:'<div class="sub">never opened</div>'}`:'<span class="sub">no link</span>'}</td>
     <td>${exp?`<span style="${expired?'color:var(--bad);font-weight:600':''}">${esc(fmtDate(exp))}</span>${expired?'<div class="sub">expired</div>':''}`:'—'}</td></tr>`;}),'No paid orders in this period.'), '', 'Delivery email status and download-link usage for each paid order.');
 }
@@ -440,6 +508,7 @@ function openTx(id){
   <dt>Fee / tax</dt><dd class="num">${money(t.fee)} / ${money(t.tax)}</dd><dt>When</dt><dd>${esc(fmtDate(t.when)+' · '+fmtTime(t.when))}</dd>
   <dt>Source</dt><dd>${esc(t.source||'—')}${t.campaign?' · '+esc(t.campaign):''}</dd>
   ${order?`<dt>Order</dt><dd class="mono">${esc(order.orderNo||'')} · ${esc(LABEL[order.st]||order.st)}${order.due?' · '+money(order.due)+' due':''}</dd><dt>Delivery email</dt><dd>${esc(order.emailStatus||'—')}${order.emailError?' — '+esc(order.emailError):''}</dd>`:''}
+  ${order&&order.items&&order.items.length>1?`<dt>Items</dt><dd>${itemLines(order,{dl:ds})}${refundLines(order)}</dd>`:''}
   ${ds.length?`<dt>Downloads</dt><dd class="num">${ds.reduce((a,d)=>a+(+d.count||0),0)} / ${ds.reduce((a,d)=>a+(+d.max||0),0)} · expires ${esc(fmtDate(ds[0].expiresAt))}</dd>`:''}</dl>
   <div style="display:flex;flex-wrap:wrap;gap:8px"><button class="btn" data-print>Print invoice</button>${t.gatewayPaymentId?`<a class="btn ghost" target="_blank" rel="noopener" href="https://dashboard.razorpay.com/app/payments/${encodeURIComponent(t.gatewayPaymentId)}">Open in Razorpay</a>`:''}
   <button class="btn ghost" data-resend="${esc(t.orderId||'')}" ${canResend?'':'disabled title="Set actions.resendEmailEndpoint in config.js"'}>Resend download email</button>
@@ -455,7 +524,7 @@ function invoiceHtml(t){
   return `<div class="invoice"><div style="display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap"><div><div style="font-weight:700;font-size:16px">${esc(I.businessName)}</div><div class="muted">${esc(I.address)}</div>${I.gstin?`<div class="muted">GSTIN ${esc(I.gstin)}</div>`:''}<div class="muted">${esc(C.brand.supportEmail)}</div></div>
   <div style="text-align:right"><div class="eyebrow">Invoice</div><div class="mono">${esc(t.invoice||'')}</div><div class="muted">${esc(fmtDate(t.when))}</div></div></div>
   <div style="margin:18px 0"><div class="eyebrow">Billed to</div><div>${esc(t.customer||'')}</div><div class="muted">${esc(t.email||'')}${t.phone?' · '+esc(t.phone):''}</div></div>
-  <table style="min-width:0"><thead><tr><th scope="col" style="width:70%">Item</th><th scope="col" class="r" style="width:30%">Amount</th></tr></thead><tbody><tr><td>${esc(t.product)}${t.kind&&!t.bump&&t.kind!=='full'?' ('+esc(kindLabel(t.kind))+')':''}</td><td class="r num">${money(t.amount,t.currency)}</td></tr></tbody><tfoot><tr><th scope="row" style="border:0">Total ${t.st==='refunded'?'(refunded)':'paid'}</th><td class="r num" style="border:0;font-weight:700">${money(t.amount,t.currency)}</td></tr></tfoot></table>
+  <table style="min-width:0"><thead><tr><th scope="col" style="width:70%">Item</th><th scope="col" class="r" style="width:30%">Amount</th></tr></thead><tbody>${(t.items||[]).length>1&&t.items.reduce((a,i)=>a+i.price,0)===+t.amount?t.items.map(i=>`<tr><td>${esc(i.product)}${i.st==='refunded'?' (refunded)':''}</td><td class="r num">${money(i.price,t.currency)}</td></tr>`).join(''):`<tr><td>${esc(t.product)}${t.kind&&!t.bump&&t.kind!=='full'?' ('+esc(kindLabel(t.kind))+')':''}</td><td class="r num">${money(t.amount,t.currency)}</td></tr>`}</tbody><tfoot><tr><th scope="row" style="border:0">Total ${t.st==='refunded'?'(refunded)':'paid'}</th><td class="r num" style="border:0;font-weight:700">${money(t.amount,t.currency)}</td></tr></tfoot></table>
   <p class="muted" style="margin:16px 0 0;font-size:12px">Payment ${esc(t.gatewayPaymentId||'')} · ${esc(I.footer)}</p></div>`;
 }
 async function callAction(url,body){

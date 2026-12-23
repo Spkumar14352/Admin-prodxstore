@@ -104,6 +104,16 @@ supabase functions deploy pxs-refund
 The function checks that the caller is an admin, takes the amount from the database, refunds at Razorpay, and marks the payment and order as refunded.
 For **Resend**, point `resendEmailEndpoint` at whatever re-sends your delivery email.
 
+## 8 — Order items and add-ons
+
+Orders with an optional add-on (for example the Business Communication Template Kit with the Blueprint) are one payment with one row per product in `pxs_order_items`. HQ reads them, and `pxs_refunds`, with test orders excluded:
+
+- **Dashboard:** add-on orders, attachment rate (add-on orders ÷ sales), add-on revenue (active add-on items, plus older separate bump payments), average order value (collected ÷ sales). *Collected* and *Refunded* count part refunds, such as one add-on refunded, from `pxs_refunds`. *By product* splits a combined payment into its items.
+- **Orders / Delivery tracking / payment drawer:** each product with its price, delivery status (Delivered, Not delivered with the reason, Pending, Refunded) and download count. Item refunds are listed, and refunds that need review are flagged. Email status *Partial* means the email went out but at least one product is still waiting.
+- Before migration `20261223_pxs_item_fulfillment` is applied there is no delivery-status column, so an item counts as delivered when its download link exists.
+
+Test: `node tests/hq-items.mjs` (demo data, needs Playwright).
+
 ## Security
 - ✅ In config.js: the Supabase URL and publishable key only. They're public by design.
 - ❌ Never in config.js: Razorpay secret, `service_role` key, Meta tokens, email passwords.
